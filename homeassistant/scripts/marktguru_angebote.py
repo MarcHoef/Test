@@ -35,14 +35,32 @@ TIMEOUT = 8  # Sekunden pro Request; shell_command bricht nach 60 s ab
 MAX_PRO_ARTIKEL = 3
 PAUSE = 0.4  # Sekunden zwischen API-Aufrufen
 
-# Händler-Filter: Anzeigename -> Prüffunktion auf den kleingeschriebenen Marktguru-Namen
-HAENDLER = {
-    "REWE": lambda n: "rewe" in n,
-    "Lidl": lambda n: "lidl" in n,
-    "Aldi": lambda n: "aldi" in n,
-    "Marktkauf": lambda n: "marktkauf" in n,
-    "dm": lambda n: n == "dm" or n.startswith(("dm-", "dm ", "dm drogerie")),
+# Bekannte Händler: Kürzel -> (Anzeigename, Prüffunktion auf den kleingeschriebenen Marktguru-Namen).
+# Welche davon aktiv sind, bestimmt --haendler (kommt aus der Automation).
+# Unbekannte Kürzel werden als Teilstring im Händlernamen gesucht.
+BEKANNTE_HAENDLER = {
+    "rewe": ("REWE", lambda n: "rewe" in n),
+    "lidl": ("Lidl", lambda n: "lidl" in n),
+    "aldi": ("Aldi", lambda n: "aldi" in n),
+    "marktkauf": ("Marktkauf", lambda n: "marktkauf" in n),
+    "dm": ("dm", lambda n: n == "dm" or n.startswith(("dm-", "dm ", "dm drogerie"))),
+    "edeka": ("Edeka", lambda n: "edeka" in n or n.startswith("e center")),
+    "netto": ("Netto", lambda n: "netto" in n),
+    "kaufland": ("Kaufland", lambda n: "kaufland" in n),
+    "penny": ("Penny", lambda n: "penny" in n),
 }
+STANDARD_HAENDLER = "rewe,lidl,aldi,marktkauf,dm"
+HAENDLER: dict = {}
+
+
+def setze_haendler(liste: str) -> None:
+    HAENDLER.clear()
+    for kuerzel in [k.strip().lower() for k in liste.split(",") if k.strip()]:
+        if kuerzel in BEKANNTE_HAENDLER:
+            name, pruef = BEKANNTE_HAENDLER[kuerzel]
+        else:
+            name, pruef = kuerzel.title(), (lambda n, k=kuerzel: k in n)
+        HAENDLER[name] = pruef
 
 KEY_PATTERNS = [
     re.compile(r"""x-apikey\s*['"]?\s*[:=]\s*['"]([^'"]{10,})['"]""", re.I),
@@ -212,12 +230,15 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--zip", default="71032")
     parser.add_argument("--items-b64", default="")
+    parser.add_argument("--haendler", default=STANDARD_HAENDLER)
     args = parser.parse_args()
+    setze_haendler(args.haendler or STANDARD_HAENDLER)
 
     now = datetime.now(timezone.utc)
     result = {
         "aktualisiert": now.isoformat(timespec="seconds"),
         "plz": args.zip,
+        "haendler": list(HAENDLER),
         "fehler": None,
         "treffer": 0,
         "artikel": [],

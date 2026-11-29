@@ -1,7 +1,7 @@
 # Angebots-Check für die Einkaufsliste
 
 Prüft die offenen Artikel der Google-Tasks-Liste `todo.einkauf` über Marktguru (inoffizielle API, PLZ 71032)
-auf Prospekt-Angebote bei **REWE, Lidl, Aldi, Marktkauf und dm** und zeigt sie im Dashboard
+auf Prospekt-Angebote bei **REWE, Lidl, Aldi, Marktkauf, dm, Edeka und Netto** (Liste in der Automations-Variable `haendler`) und zeigt sie im Dashboard
 „Haussteuerung“ → Tab **Info** unter der Einkaufsliste.
 
 ## Bereits in Home Assistant angelegt

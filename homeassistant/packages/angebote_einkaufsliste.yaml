@@ -11,7 +11,7 @@ shell_command:
   # Templates werden nach dem Rendern per shlex zerlegt -> Artikel als Base64, damit
   # Leerzeichen/Anführungszeichen in Artikelnamen nichts kaputt machen.
   marktguru_angebote: >-
-    python3 /config/scripts/marktguru_angebote.py --zip 71032 --items-b64 {{ items | to_json | base64_encode }}
+    python3 /config/scripts/marktguru_angebote.py --zip 71032 --items-b64 {{ items | to_json | base64_encode }} --haendler {{ (haendler | default('rewe,lidl,aldi,marktkauf,dm')) | replace(' ', '') }}
 
 template:
   - triggers:
@@ -25,4 +25,5 @@ template:
         attributes:
           aktualisiert: "{{ trigger.event.data.aktualisiert | default(none) }}"
           fehler: "{{ trigger.event.data.fehler | default(none) }}"
+          haendler: "{{ trigger.event.data.haendler | default([]) }}"
           artikel: "{{ trigger.event.data.artikel | default([]) }}"
