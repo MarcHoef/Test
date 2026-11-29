@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Sucht Prospekt-Angebote für Einkaufslisten-Artikel über die (inoffizielle) Marktguru-API.
+
+Aufruf (durch Home Assistant shell_command):
+    python3 marktguru_angebote.py --zip 71032 --items-b64 <base64(JSON-Liste der Artikel)>
+
+Ausgabe: genau ein JSON-Objekt auf stdout. Das Skript endet immer mit Exit-Code 0;
+Fehler stehen im Feld "fehler", damit Home Assistant das Ergebnis trotzdem verarbeiten kann.
+
+Nur Python-Standardbibliothek, läuft im Home-Assistant-Container.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+API_BASE = "https://api.marktguru.de/api/v1"
+WEB_BASE = "https://www.marktguru.de"
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+)
+KEY_CACHE = Path(__file__).with_name(".marktguru_key")
+TIMEOUT = 8  # Sekunden pro Request; shell_command bricht nach 60 s ab
+MAX_PRO_ARTIKEL = 3
+PAUSE = 0.4  # Sekunden zwischen API-Aufrufen
+
+# Händler-Filter: Anzeigename -> Prüffunktion auf den kleingeschriebenen Marktguru-Namen
+HAENDLER = {
+    "REWE": lambda n: "rewe" in n,
+    "Lidl": lambda n: "lidl" in n,
+    "Aldi": lambda n: "aldi" in n,
+    "Marktkauf": lambda n: "marktkauf" in n,
+    "dm": lambda n: n == "dm" or n.startswith(("dm-", "dm ", "dm drogerie")),
+}
+
+KEY_PATTERNS = [
+    re.compile(r"""x-apikey\s*['"]?\s*[:=]\s*['"]([^'"]{10,})['"]""", re.I),
+    re.compile(r"""apiKey\s*['"]?\s*[:=]\s*['"]([^'"]{10,})['"]"""),
+]
+B64_PATTERN = re.compile(r"""['"]([A-Za-z0-9+/]{38,58}=)['"]""")
+SCRIPT_SRC = re.compile(r"""<script[^>]+src=["']([^"']+)["']""", re.I)
+
+
+class KeyInvalid(Exception):
+    pass
+
+
+def http_get(url: str, headers: dict | None = None) -> tuple[int, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as err:
+        return err.code, ""
+
+
+def search(key: str, query: str, zip_code: str, limit: int = 50) -> dict:
+    params = urllib.parse.urlencode(
+        {"as": "web", "q": query, "limit": limit, "offset": 0, "zipCode": zip_code}
+    )
+    status, body = http_get(
+        f"{API_BASE}/offers/search?{params}",
+        {"x-apikey": key, "accept": "application/json"},
+    )
+    if status in (401, 403):
+        raise KeyInvalid(f"HTTP {status}")
+    if status != 200:
+        raise RuntimeError(f"Marktguru antwortet mit HTTP {status}")
+    return json.loads(body)
+
+
+def key_works(key: str, zip_code: str) -> bool:
+    try:
+        search(key, "milch", zip_code, limit=1)
+        return True
+    except Exception:
+        return False
+
+
+def find_key(zip_code: str) -> str:
+    """Liest den öffentlichen Web-API-Key aus der Marktguru-Webseite bzw. deren Skripten."""
+    candidates: list[str] = []
+    sources: list[str] = []
+    for path in ("/", "/search?q=milch", "/suche?q=milch"):
+        status, html = http_get(WEB_BASE + path)
+        if status == 200 and html:
+            sources.append(html)
+            for src in SCRIPT_SRC.findall(html)[:20]:
+                url = urllib.parse.urljoin(WEB_BASE + "/", src)
+                if "marktguru" not in urllib.parse.urlparse(url).netloc:
+                    continue
+                s_status, js = http_get(url)
+                if s_status == 200 and js:
+                    sources.append(js)
+            break
+    for text in sources:
+        for pattern in KEY_PATTERNS:
+            candidates += pattern.findall(text)
+    for text in sources:
+        candidates += B64_PATTERN.findall(text)
+    seen = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if key_works(cand, zip_code):
+            return cand
+    raise RuntimeError("Kein gültiger Marktguru-API-Key auf der Webseite gefunden")
+
+
+def get_key(zip_code: str, force: bool = False) -> str:
+    if not force and KEY_CACHE.exists():
+        key = KEY_CACHE.read_text().strip()
+        if key:
+            return key
+    key = find_key(zip_code)
+    try:
+        KEY_CACHE.write_text(key)
+    except OSError:
+        pass
+    return key
+
+
+def parse_date(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def haendler_name(advertisers: list) -> str | None:
+    for adv in advertisers or []:
+        name = str((adv or {}).get("name", "")).strip().lower()
+        for anzeige, passt in HAENDLER.items():
+            if passt(name):
+                return anzeige
+    return None
+
+
+def relevant(query: str, offer: dict) -> bool:
+    """Alle Wörter (>= 3 Zeichen) des Artikels müssen in Produkt/Marke/Beschreibung vorkommen."""
+    text = " ".join(
+        [
+            str((offer.get("product") or {}).get("name", "")),
+            str((offer.get("brand") or {}).get("name", "")),
+            str(offer.get("description") or ""),
+        ]
+    ).lower()
+    words = [w for w in re.findall(r"\w+", query.lower()) if len(w) >= 3]
+    return all(w in text for w in words) if words else False
+
+
+def convert(offer: dict, haendler: str, now: datetime) -> dict | None:
+    price = offer.get("price")
+    if price is None:
+        return None
+    dates = offer.get("validityDates") or [{}]
+    von = parse_date(dates[0].get("from"))
+    bis = parse_date(dates[0].get("to"))
+    if bis and bis < now:
+        return None
+    old = offer.get("oldPrice")
+    rabatt = None
+    if old and old > price:
+        rabatt = round((1 - price / old) * 100)
+    unit = (offer.get("unit") or {}).get("shortName")
+    produkt = str((offer.get("product") or {}).get("name", "")).strip()
+    marke = str((offer.get("brand") or {}).get("name", "") or "").strip()
+    return {
+        "haendler": haendler,
+        "produkt": produkt,
+        "marke": marke,
+        "preis": round(float(price), 2),
+        "alt": round(float(old), 2) if rabatt else None,
+        "rabatt": rabatt,
+        "grundpreis": offer.get("referencePrice"),
+        "einheit": unit,
+        "von": von.date().isoformat() if von else None,
+        "bis": bis.date().isoformat() if bis else None,
+    }
+
+
+def angebote_fuer(key: str, artikel: str, zip_code: str, now: datetime) -> list[dict]:
+    data = search(key, artikel, zip_code)
+    treffer = []
+    for offer in data.get("results") or []:
+        haendler = haendler_name(offer.get("advertisers"))
+        if not haendler or not relevant(artikel, offer):
+            continue
+        item = convert(offer, haendler, now)
+        if item:
+            treffer.append(item)
+    treffer.sort(key=lambda o: (o["rabatt"] is None, o["preis"]))
+    return treffer[:MAX_PRO_ARTIKEL]
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--zip", default="71032")
+    parser.add_argument("--items-b64", default="")
+    args = parser.parse_args()
+
+    now = datetime.now(timezone.utc)
+    result = {
+        "aktualisiert": now.isoformat(timespec="seconds"),
+        "plz": args.zip,
+        "fehler": None,
+        "treffer": 0,
+        "artikel": [],
+    }
+    try:
+        raw = base64.b64decode(args.items_b64).decode("utf-8") if args.items_b64 else "[]"
+        artikel_liste = [str(a).strip() for a in json.loads(raw) if str(a).strip()]
+    except Exception as err:  # noqa: BLE001
+        result["fehler"] = f"Artikelliste unlesbar: {err}"
+        print(json.dumps(result, ensure_ascii=False))
+        return
+
+    started = time.monotonic()
+    try:
+        key = get_key(args.zip)
+        for artikel in artikel_liste:
+            if time.monotonic() - started > 45:
+                result["fehler"] = "Zeitlimit erreicht, nicht alle Artikel geprüft"
+                break
+            try:
+                angebote = angebote_fuer(key, artikel, args.zip, now)
+            except KeyInvalid:
+                key = get_key(args.zip, force=True)
+                angebote = angebote_fuer(key, artikel, args.zip, now)
+            result["artikel"].append({"name": artikel, "angebote": angebote})
+            time.sleep(PAUSE)
+    except Exception as err:  # noqa: BLE001
+        result["fehler"] = str(err)
+
+    result["treffer"] = sum(1 for a in result["artikel"] if a["angebote"])
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+    sys.exit(0)

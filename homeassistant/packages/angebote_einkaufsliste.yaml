@@ -1,0 +1,28 @@
+# Angebots-Check für die Google-Tasks-Einkaufsliste (todo.einkauf)
+# Ablage: /config/packages/angebote_einkaufsliste.yaml
+# Voraussetzung in configuration.yaml:
+#   homeassistant:
+#     packages: !include_dir_named packages
+#
+# Die Automation "Einkaufsliste: Angebote prüfen" (in der UI angelegt) ruft das
+# shell_command auf und schickt das Ergebnis als Event an den Sensor unten.
+
+shell_command:
+  # Templates werden nach dem Rendern per shlex zerlegt -> Artikel als Base64, damit
+  # Leerzeichen/Anführungszeichen in Artikelnamen nichts kaputt machen.
+  marktguru_angebote: >-
+    python3 /config/scripts/marktguru_angebote.py --zip 71032 --items-b64 {{ items | to_json | base64_encode }}
+
+template:
+  - triggers:
+      - trigger: event
+        event_type: angebote_einkaufsliste
+    sensor:
+      - name: Angebote Einkaufsliste
+        unique_id: angebote_einkaufsliste
+        icon: mdi:sale
+        state: "{{ trigger.event.data.treffer | default(0) }}"
+        attributes:
+          aktualisiert: "{{ trigger.event.data.aktualisiert | default(none) }}"
+          fehler: "{{ trigger.event.data.fehler | default(none) }}"
+          artikel: "{{ trigger.event.data.artikel | default([]) }}"
