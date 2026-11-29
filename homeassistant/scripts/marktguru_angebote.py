@@ -169,17 +169,43 @@ def haendler_name(advertisers: list) -> str | None:
     return None
 
 
-def relevant(query: str, offer: dict) -> bool:
-    """Alle Wörter (>= 3 Zeichen) des Artikels müssen in Produkt/Marke/Beschreibung vorkommen."""
-    text = " ".join(
-        [
-            str((offer.get("product") or {}).get("name", "")),
-            str((offer.get("brand") or {}).get("name", "")),
-            str(offer.get("description") or ""),
-        ]
-    ).lower()
-    words = [w for w in re.findall(r"\w+", query.lower()) if len(w) >= 3]
-    return all(w in text for w in words) if words else False
+def _tokens(text: str) -> list[str]:
+    return re.findall(r"\w+", text.lower())
+
+
+def _wort_passt(wort: str, tokens: list[str]) -> bool:
+    """Deutsches Kompositum: Das Grundwort steht hinten.
+
+    "Markenbutter" ist Butter, "Buttercroissant" ist ein Croissant. Akzeptiert werden
+    deshalb nur gleiche Wörter, Wörter die auf das Suchwort enden, oder kleine
+    Flexionsunterschiede (Tomaten/Tomate).
+    """
+    # Suchwort ohne 0-2 Endbuchstaben (Tomaten -> Tomate), mindestens 4 Zeichen
+    staemme = {wort} | {wort[:-k] for k in (1, 2) if len(wort) - k >= 4}
+    for t in tokens:
+        # Token ohne 0-2 Endbuchstaben (Rispentomaten -> Rispentomate)
+        for t_kurz in {t} | {t[:-k] for k in (1, 2) if len(t) - k >= 3}:
+            if any(t_kurz.endswith(s) for s in staemme):
+                return True
+    return False
+
+
+def relevanz(query: str, offer: dict) -> int:
+    """2 = passt im Produktnamen/Marke, 1 = passt nur in der Beschreibung, 0 = kein Treffer."""
+    words = [w for w in _tokens(query) if len(w) >= 3]
+    if not words:
+        return 0
+    name = _tokens(
+        str((offer.get("product") or {}).get("name", ""))
+        + " "
+        + str((offer.get("brand") or {}).get("name", ""))
+    )
+    if all(_wort_passt(w, name) for w in words):
+        return 2
+    beschreibung = name + _tokens(str(offer.get("description") or ""))
+    if all(_wort_passt(w, beschreibung) for w in words):
+        return 1
+    return 0
 
 
 def convert(offer: dict, haendler: str, now: datetime) -> dict | None:
@@ -217,13 +243,17 @@ def angebote_fuer(key: str, artikel: str, zip_code: str, now: datetime) -> list[
     treffer = []
     for offer in data.get("results") or []:
         haendler = haendler_name(offer.get("advertisers"))
-        if not haendler or not relevant(artikel, offer):
+        if not haendler:
+            continue
+        score = relevanz(artikel, offer)
+        if not score:
             continue
         item = convert(offer, haendler, now)
         if item:
-            treffer.append(item)
-    treffer.sort(key=lambda o: (o["rabatt"] is None, o["preis"]))
-    return treffer[:MAX_PRO_ARTIKEL]
+            treffer.append((score, item))
+    # Erst die besten Namens-Treffer, dann mit Rabatt, dann nach Preis
+    treffer.sort(key=lambda t: (-t[0], t[1]["rabatt"] is None, t[1]["preis"]))
+    return [item for _, item in treffer[:MAX_PRO_ARTIKEL]]
 
 
 def main() -> None:
