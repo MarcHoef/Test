@@ -170,7 +170,12 @@ def haendler_name(advertisers: list) -> str | None:
 
 
 def _tokens(text: str) -> list[str]:
-    return re.findall(r"\w+", text.lower())
+    """Wörter; bei Bindestrich-Wörtern zählt nur das Grundwort hinten.
+
+    "Butter-Croissant" -> "croissant", "Bio-Dinkel-Spaghetti" -> "spaghetti".
+    """
+    woerter = re.findall(r"\w+(?:-\w+)*", text.lower())
+    return [w.split("-")[-1] for w in woerter]
 
 
 def _wort_passt(wort: str, tokens: list[str]) -> bool:
@@ -191,16 +196,17 @@ def _wort_passt(wort: str, tokens: list[str]) -> bool:
 
 
 def relevanz(query: str, offer: dict) -> int:
-    """2 = passt im Produktnamen/Marke, 1 = passt nur in der Beschreibung, 0 = kein Treffer."""
-    words = [w for w in _tokens(query) if len(w) >= 3]
+    """3 = Produktname endet auf den Artikel ("Bio Cherry Tomaten"),
+    2 = passt irgendwo in Produktname/Marke ("Kaffee Unser Bester"),
+    1 = passt nur in der Beschreibung, 0 = kein Treffer."""
+    words = [w for w in re.findall(r"\w+", query.lower()) if len(w) >= 3]
     if not words:
         return 0
-    name = _tokens(
-        str((offer.get("product") or {}).get("name", ""))
-        + " "
-        + str((offer.get("brand") or {}).get("name", ""))
-    )
+    produkt = _tokens(str((offer.get("product") or {}).get("name", "")))
+    name = produkt + _tokens(str((offer.get("brand") or {}).get("name", "")))
     if all(_wort_passt(w, name) for w in words):
+        if produkt and _wort_passt(words[-1], produkt[-1:]):
+            return 3
         return 2
     beschreibung = name + _tokens(str(offer.get("description") or ""))
     if all(_wort_passt(w, beschreibung) for w in words):
@@ -241,6 +247,7 @@ def convert(offer: dict, haendler: str, now: datetime) -> dict | None:
 def angebote_fuer(key: str, artikel: str, zip_code: str, now: datetime) -> list[dict]:
     data = search(key, artikel, zip_code)
     treffer = []
+    gesehen = set()
     for offer in data.get("results") or []:
         haendler = haendler_name(offer.get("advertisers"))
         if not haendler:
@@ -249,8 +256,13 @@ def angebote_fuer(key: str, artikel: str, zip_code: str, now: datetime) -> list[
         if not score:
             continue
         item = convert(offer, haendler, now)
-        if item:
-            treffer.append((score, item))
+        if not item:
+            continue
+        schluessel = (item["haendler"], item["marke"], item["produkt"], item["preis"])
+        if schluessel in gesehen:
+            continue
+        gesehen.add(schluessel)
+        treffer.append((score, item))
     # Erst die besten Namens-Treffer, dann mit Rabatt, dann nach Preis
     treffer.sort(key=lambda t: (-t[0], t[1]["rabatt"] is None, t[1]["preis"]))
     return [item for _, item in treffer[:MAX_PRO_ARTIKEL]]
