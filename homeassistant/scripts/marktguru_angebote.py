@@ -195,21 +195,50 @@ def _wort_passt(wort: str, tokens: list[str]) -> bool:
     return False
 
 
+def _suchwoerter(query: str) -> list[str]:
+    return [w for w in re.findall(r"\w+", query.lower()) if len(w) >= 3]
+
+
+def _wort_drin(wort: str, text: str) -> bool:
+    """Beiwort irgendwo im Text, auch mitten im Kompositum ("dinkel" in "Dinkelspaghetti")."""
+    staemme = {wort} | {wort[:-k] for k in (1, 2) if len(wort) - k >= 4}
+    return any(s in text for s in staemme)
+
+
+def _grundwort(words: list[str], tokens: list[str], text: str) -> str | None:
+    """Mehrere Suchwörter, Reihenfolge egal: Eines muss das Grundwort sein
+    (Spaghetti in "Dinkelspaghetti"), alle anderen dürfen irgendwo stehen.
+    Bei einem einzigen Wort gilt nur die strenge Grundwort-Regel."""
+    for i, w in enumerate(words):
+        if not _wort_passt(w, tokens):
+            continue
+        if all(_wort_drin(o, text) for j, o in enumerate(words) if j != i):
+            return w
+    return None
+
+
 def relevanz(query: str, offer: dict) -> int:
     """3 = Produktname endet auf den Artikel ("Bio Cherry Tomaten"),
     2 = passt irgendwo in Produktname/Marke ("Kaffee Unser Bester"),
     1 = passt nur in der Beschreibung, 0 = kein Treffer."""
-    words = [w for w in re.findall(r"\w+", query.lower()) if len(w) >= 3]
+    words = _suchwoerter(query)
     if not words:
         return 0
-    produkt = _tokens(str((offer.get("product") or {}).get("name", "")))
-    name = produkt + _tokens(str((offer.get("brand") or {}).get("name", "")))
-    if all(_wort_passt(w, name) for w in words):
-        if produkt and _wort_passt(words[-1], produkt[-1:]):
+    produkt_text = str((offer.get("product") or {}).get("name", "")).lower()
+    marke_text = str((offer.get("brand") or {}).get("name", "") or "").lower()
+    produkt = _tokens(produkt_text)
+    name = produkt + _tokens(marke_text)
+    kopf = _grundwort(words, name, f"{produkt_text} {marke_text}")
+    if kopf:
+        if produkt and _wort_passt(kopf, produkt[-1:]):
             return 3
         return 2
-    beschreibung = name + _tokens(str(offer.get("description") or ""))
-    if all(_wort_passt(w, beschreibung) for w in words):
+    beschreibung_text = str(offer.get("description") or "").lower()
+    if _grundwort(
+        words,
+        name + _tokens(beschreibung_text),
+        f"{produkt_text} {marke_text} {beschreibung_text}",
+    ):
         return 1
     return 0
 
@@ -245,10 +274,24 @@ def convert(offer: dict, haendler: str, now: datetime) -> dict | None:
 
 
 def angebote_fuer(key: str, artikel: str, zip_code: str, now: datetime) -> list[dict]:
-    data = search(key, artikel, zip_code)
+    # Mehrere Wörter ("Spaghetti Dinkel"): zusätzlich nach jedem Wort einzeln suchen,
+    # denn Marktguru findet "Dinkelspaghetti" nicht über die Wortfolge.
+    woerter = _suchwoerter(artikel)
+    anfragen = [artikel] + (woerter if len(woerter) > 1 else [])
+    ergebnisse = []
+    ids = set()
+    for i, anfrage in enumerate(anfragen):
+        if i:
+            time.sleep(PAUSE)
+        for offer in search(key, anfrage, zip_code).get("results") or []:
+            oid = offer.get("id")
+            if oid is not None and oid in ids:
+                continue
+            ids.add(oid)
+            ergebnisse.append(offer)
     treffer = []
     gesehen = set()
-    for offer in data.get("results") or []:
+    for offer in ergebnisse:
         haendler = haendler_name(offer.get("advertisers"))
         if not haendler:
             continue
